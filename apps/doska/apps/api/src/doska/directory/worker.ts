@@ -4,6 +4,7 @@ import {
   DirectoryProjectionError,
   PostgresDirectoryProjection,
 } from "./projection";
+import { createIdentityRefresher } from "./refresh-identity";
 import { DirectorySynchronizer } from "./synchronizer";
 
 type DirectorySource = Pick<
@@ -11,6 +12,7 @@ type DirectorySource = Pick<
   "departments" | "employees" | "changes"
 >;
 type Projection = Pick<PostgresDirectoryProjection, "revision" | "publish">;
+const CATCH_UP_TIMEOUT_MS = 5_000;
 
 /** Per-process readiness remains cold until this consumer has caught up. */
 export class DirectoryWorker {
@@ -20,7 +22,8 @@ export class DirectoryWorker {
   private readyFrom = 0;
   private lastSuccessAt = 0;
   private timer?: ReturnType<typeof setTimeout>;
-  private pending?: Promise<void>;
+  private pending?: Promise<boolean>;
+  private queued?: Promise<boolean>;
   private stopped = true;
   private stopping = false;
   private lastTime = -Infinity;
@@ -81,6 +84,37 @@ export class DirectoryWorker {
     this.schedule(0);
   }
 
+  // An in-flight poll may already have read the cursor before the login.
+  // Queue one shared pass after it, using the same publisher and CAS.
+  async catchUp(): Promise<boolean> {
+    if (!this.ready()) return false;
+    if (!this.queued) {
+      // Bound the caller's wait. A slow publication still belongs to the
+      // worker and must finish before the next poll can begin.
+      const deadlineAt = this.clock().getTime() + CATCH_UP_TIMEOUT_MS;
+      let timer: ReturnType<typeof setTimeout>;
+      const deadline = new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(false), CATCH_UP_TIMEOUT_MS);
+      });
+      const poll = this.pollAfterCurrent(deadlineAt).finally(() =>
+        clearTimeout(timer),
+      );
+      this.queued = Promise.race([poll, deadline]);
+    }
+    return this.queued;
+  }
+
+  private async pollAfterCurrent(deadlineAt: number) {
+    await this.pending;
+    // Later logins may already be beyond this pass's cursor. Allow them to
+    // queue one more pass while this one is publishing.
+    this.queued = undefined;
+    if (!this.ready() || this.clock().getTime() >= deadlineAt) return false;
+    clearTimeout(this.timer);
+    this.pending = this.run();
+    return this.pending;
+  }
+
   async stop(): Promise<void> {
     if (this.stopping) {
       await this.pending;
@@ -107,13 +141,13 @@ export class DirectoryWorker {
     const started = this.clock().getTime();
     try {
       this.expectedRevision ??= await this.projection.revision();
-      if (this.stopped) return;
+      if (this.stopped) return false;
       const generation = await this.synchronizer.runOnce();
-      if (!this.stopped) {
-        this.readyFrom = generation.requestStartedAt.getTime();
-        this.readyUntil = generation.leaseUntil.getTime();
-        this.lastSuccessAt = this.now().getTime();
-      }
+      if (this.stopped) return false;
+      this.readyFrom = generation.requestStartedAt.getTime();
+      this.readyUntil = generation.leaseUntil.getTime();
+      this.lastSuccessAt = this.now().getTime();
+      return true;
     } catch (error) {
       const code =
         error instanceof DirectoryClientError ||
@@ -126,6 +160,7 @@ export class DirectoryWorker {
         this.synchronizer.invalidate();
       }
       if (!this.stopped) this.reportError(code);
+      return false;
     } finally {
       if (!this.stopped)
         this.schedule(Math.max(0, 15_000 - (this.clock().getTime() - started)));
@@ -133,18 +168,22 @@ export class DirectoryWorker {
   }
 }
 
-export function createConfiguredDirectoryWorker() {
+export function createConfiguredDirectory() {
   const machineTokenFile = process.env.DOSKA_DIRECTORY_TOKEN_FILE;
-  if (!machineTokenFile || !process.env.DOSKA_MODULE_INSTANCE_ID || !process.env.DOSKA_DIRECTORY_ORIGIN)
+  const instanceID = process.env.DOSKA_MODULE_INSTANCE_ID;
+  const origin = process.env.DOSKA_DIRECTORY_ORIGIN;
+  if (!machineTokenFile || !instanceID || !origin)
     throw new DirectoryClientError("invalid_configuration");
-  return new DirectoryWorker(
-    new PlatformDirectoryClient({
-      origin: process.env.DOSKA_DIRECTORY_ORIGIN ?? "",
-      instanceID: process.env.DOSKA_MODULE_INSTANCE_ID,
-      machineTokenFile,
-    }),
-    new PostgresDirectoryProjection(),
-  );
+  const client = new PlatformDirectoryClient({
+    origin,
+    instanceID,
+    machineTokenFile,
+  });
+  const worker = new DirectoryWorker(client, new PostgresDirectoryProjection());
+  return {
+    worker,
+    resolveIdentity: createIdentityRefresher(client, () => worker.catchUp()),
+  };
 }
 
 /** The actual Node server uses this gate, so a restart cannot reuse an old DB lease. */

@@ -1,12 +1,11 @@
 import { metricsFetch } from "./doska/metrics-fetch";
 import { renderDoskaMetrics } from "./doska/telemetry";
 import { createDoskaAttachmentUpload } from "./doska/attachments/upload-http";
-import { refreshRequestIdentity } from "./doska/directory/refresh-identity";
 import type { HttpBindings } from "@hono/node-server";
 import type { MiddlewareHandler } from "hono";
 import { createDoskaHttpIdentity } from "./doska/http-identity";
 import {
-  createConfiguredDirectoryWorker,
+  createConfiguredDirectory,
   directoryReadyFetch,
 } from "./doska/directory/worker";
 import { isDoskaIntegrated } from "./doska/mode";
@@ -236,8 +235,14 @@ function buildContentDisposition(filename: string, inline: boolean) {
   return `${disposition}; filename="${asciiFallback}"; filename*=UTF-8''${encodedFilename}`;
 }
 
+type Directory = ReturnType<typeof createConfiguredDirectory>;
+let directory: Directory | undefined;
+function configuredDirectory() {
+  return (directory ??= createConfiguredDirectory());
+}
+
 export function createApp(
-  options: { resolveIdentity?: typeof refreshRequestIdentity } = {},
+  options: { resolveIdentity?: Directory["resolveIdentity"] } = {},
 ) {
   const app = new Hono<AppVariables>();
   if (isDoskaIntegrated()) {
@@ -1177,7 +1182,7 @@ export async function startServer(
   let shuttingDown = false;
 
   const directoryWorker = isDoskaIntegrated()
-    ? createConfiguredDirectoryWorker()
+    ? configuredDirectory().worker
     : undefined;
   directoryWorker?.start();
   if (isDoskaIntegrated()) doskaLiveListener.start();
@@ -1232,7 +1237,9 @@ export async function startServer(
   });
 }
 
-const createdApp = createApp({ resolveIdentity: refreshRequestIdentity });
+const createdApp = createApp({
+  resolveIdentity: (subject) => configuredDirectory().resolveIdentity(subject),
+});
 const {
   app,
   injectWebSocket,

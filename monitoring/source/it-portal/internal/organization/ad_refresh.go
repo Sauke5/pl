@@ -75,7 +75,7 @@ func (s *Store) ADPlan(ctx context.Context, namespace, subject, after string, li
 		return p, ErrInvalid
 	}
 	rows, err = tx.Query(ctx, `SELECT subject,object_guid,revision FROM org_employees WHERE provider='ad' AND provider_namespace=$1
- AND ($2='' OR subject=$2) AND subject>$3 ORDER BY subject LIMIT $4`, namespace, subject, after, limit+1)
+ AND body->'managed_ad_revision' IS NULL AND ($2='' OR subject=$2) AND subject>$3 ORDER BY subject LIMIT $4`, namespace, subject, after, limit+1)
 	if err != nil {
 		return p, err
 	}

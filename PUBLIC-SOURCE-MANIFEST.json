@@ -1420,8 +1420,8 @@
     },
     {
       "path": "apps/doska/apps/api/src/doska/directory/refresh-identity.ts",
-      "sha256": "6d44219f0080a7e184526cfdf467aa6f9fb9edbd5b83abcf42f21ac0200522be",
-      "size": 3308
+      "sha256": "25dd6aaba4af83069944232875401ed942fdc75d1d443814a14cc8ff127661cf",
+      "size": 3225
     },
     {
       "path": "apps/doska/apps/api/src/doska/directory/synchronizer.test.ts",
@@ -1435,13 +1435,13 @@
     },
     {
       "path": "apps/doska/apps/api/src/doska/directory/worker.test.ts",
-      "sha256": "46132851526165f39228bdbf58e56a32b39971f0ea8d6e1589dffacb5b78e0e6",
-      "size": 13080
+      "sha256": "406412091449d9c9504fe56e86242cf9e3346f2ef7dd4567b525be18b56d0f00",
+      "size": 20853
     },
     {
       "path": "apps/doska/apps/api/src/doska/directory/worker.ts",
-      "sha256": "966aa14ea87973f5b579041bd0f6be28a1006b65411808604320b01c8adefbb6",
-      "size": 5416
+      "sha256": "db639348cb6af5a908d761075926667d97fa832a1625a74ea7eaeac329e6dcc7",
+      "size": 6927
     },
     {
       "path": "apps/doska/apps/api/src/doska/fields/routes.ts",
@@ -2715,8 +2715,8 @@
     },
     {
       "path": "apps/doska/apps/api/src/index.ts",
-      "sha256": "49b9259c4157eb19988c9111db74f4239389f760b686021f0ac881403ffaefbf",
-      "size": 42636
+      "sha256": "370da9aa2aede128e1c6712804b87a34b11293fd913e04652de335ecdb74be65",
+      "size": 42778
     },
     {
       "path": "apps/doska/apps/api/src/instance/controllers/get-instance-status.ts",
@@ -17149,6 +17149,11 @@
       "size": 1036
     },
     {
+      "path": "docs/releases/0.9.8.json",
+      "sha256": "1a5394f9ddd3f19f6e588b0d6f518010e273a4681c7ccc7a4cc2f6cd932a7467",
+      "size": 1567
+    },
+    {
       "path": "installer/LICENSES.txt",
       "sha256": "23637104cd1e020cbfada2f95cd098e1da0649c7c13da72186f9a524710384f8",
       "size": 4618
@@ -17190,8 +17195,8 @@
     },
     {
       "path": "installer/core-modules.ru.md",
-      "sha256": "0c411c1083da5fd60b17f1f01960fac249912900e255068b0ed9fc9cb707d8d4",
-      "size": 24169
+      "sha256": "8aee5ef3c15711b841cae17bcd46f303a2b992af387e6db50b8df1e4cee21f37",
+      "size": 25807
     },
     {
       "path": "installer/delivery-proxy.py",
@@ -17400,8 +17405,8 @@
     },
     {
       "path": "installer/syslog-controller.py",
-      "sha256": "3bed2b9207b304e7ec0afedc896fb3d6872d9230dcd0fd84db9e802d8c33ea0e",
-      "size": 37094
+      "sha256": "34153f3481cd7fa37159099ba7727db5b99c5debc808d69f957e8d0d4a241316",
+      "size": 40042
     },
     {
       "path": "installer/tests/test_alertmanager_controller.py",
@@ -17805,8 +17810,8 @@
     },
     {
       "path": "installer/tests/test_syslog_controller.py",
-      "sha256": "40e8c5a2fda0d9e9e583884acb7d4de7bbe8d25530f3253e99332c3574703c0b",
-      "size": 25424
+      "sha256": "02f5ab3c1dd1f5b6c1324553a5073721796b8b252c8f90b05572288b3612855a",
+      "size": 36141
     },
     {
       "path": "installer/tests/test_upgrade_status.py",
@@ -19800,8 +19805,8 @@
     },
     {
       "path": "monitoring/source/it-portal/internal/modules/manager.go",
-      "sha256": "86be3751bff1928501429138f5c54c3761769037756d2df75eba69cd2ca33b24",
-      "size": 15476
+      "sha256": "89c73effa0e036c6003af718b7123d2ae563aae509748749e950afd7b01ad364",
+      "size": 16116
     },
     {
       "path": "monitoring/source/it-portal/internal/modules/native_control.go",
@@ -19920,8 +19925,8 @@
     },
     {
       "path": "monitoring/source/it-portal/internal/organization/ad_refresh.go",
-      "sha256": "fc7a2245a79120dfec3a1e51a90f21da5158a3640be2e713d6282a4f9524e1ec",
-      "size": 7805
+      "sha256": "aee629af2c651ba2228fc0dbf25c07e63b9ca46579d8d61e12342a8dbda192c5",
+      "size": 7845
     },
     {
       "path": "monitoring/source/it-portal/internal/organization/ad_refresh_integration_test.go",
@@ -19929,9 +19934,14 @@
       "size": 6220
     },
     {
+      "path": "monitoring/source/it-portal/internal/organization/managed_ad.go",
+      "sha256": "bfe4be633c99bdb0ad3509f04b8af58ad7c40381d56210598753a533ed67ef06",
+      "size": 2281
+    },
+    {
       "path": "monitoring/source/it-portal/internal/organization/organization.go",
-      "sha256": "d1600f3dc7600adbe06b523373c80fabbacea2f9fa71c04bd6551ad8674db7ed",
-      "size": 7960
+      "sha256": "42d14f3ef602ea2f15a9721056b63b4a616dbb8a00c7e504c3f04edd73a69b13",
+      "size": 8039
     },
     {
       "path": "monitoring/source/it-portal/internal/organization/organization_test.go",
@@ -19945,8 +19955,8 @@
     },
     {
       "path": "monitoring/source/it-portal/internal/organization/store.go",
-      "sha256": "b243ef6be0a31cb6c6cd59a3a9fa54ec51f0582d672193522fdbdbfabc5faa9d",
-      "size": 23338
+      "sha256": "e956afdb568baaf44eac9c7a32978b5d66916f5471299e1afaf7cc7ff137de1a",
+      "size": 23902
     },
     {
       "path": "monitoring/source/it-portal/internal/organization/store_integration_test.go",
@@ -20270,8 +20280,8 @@
     },
     {
       "path": "monitoring/source/it-portal/internal/server/auth.go",
-      "sha256": "0a849f936891f1d7544258a6ebe17972e2d05101497fc7020f3aabd445584b7f",
-      "size": 15708
+      "sha256": "12bebe294addba1ee333a7dfb5cc1afab6840c02888e884aacb3716ce79ef549",
+      "size": 15884
     },
     {
       "path": "monitoring/source/it-portal/internal/server/auth_oidc_test.go",
@@ -20490,8 +20500,8 @@
     },
     {
       "path": "monitoring/source/it-portal/internal/server/doska_directory_local.go",
-      "sha256": "85521a88775516d9aae2d828871d3ec53b1b1b9354f3e6e811c93737917dedfc",
-      "size": 4727
+      "sha256": "61ae3efbe8b9397e995f95e13f1468885fc0d3a7c8a72876fa258b6759c0b186",
+      "size": 4841
     },
     {
       "path": "monitoring/source/it-portal/internal/server/doska_directory_local_test.go",
@@ -20535,8 +20545,8 @@
     },
     {
       "path": "monitoring/source/it-portal/internal/server/doska_gateway.go",
-      "sha256": "2b58b7f6eca17698f51aece92f6490717cfd19e04fbafa6864e6bfcf423dd72f",
-      "size": 17260
+      "sha256": "b647aeede19e7dcf3b3f5f0c6ba1218df3d8d16dcb926273525b7f771a5a6d68",
+      "size": 18545
     },
     {
       "path": "monitoring/source/it-portal/internal/server/doska_gateway_notifications_converter_test.go",
@@ -20582,6 +20592,11 @@
       "path": "monitoring/source/it-portal/internal/server/doska_integration_test.go",
       "sha256": "374ab4c42c89022ea545d20bcef1e5914102aba44ced05c4bcc81533ef6efeb0",
       "size": 2065
+    },
+    {
+      "path": "monitoring/source/it-portal/internal/server/doska_managed_ad_test.go",
+      "sha256": "9f2a7595b9a00cfd4bf2009ac8113ed581d078a192e65bd18eaa0a18f466bf41",
+      "size": 9116
     },
     {
       "path": "monitoring/source/it-portal/internal/server/doska_resource_search.go",
@@ -21675,8 +21690,8 @@
     },
     {
       "path": "monitoring/source/it-portal/internal/store/local_directory.go",
-      "sha256": "fb1ed6ed9311c8b58fee1323250aae75bbb69ca91ee60b0f0d71232a34f61e3c",
-      "size": 16353
+      "sha256": "8a227f39586f95e8f8ebf8254eb0138c53879e24a9c12bfa6ce34e5c97db79c8",
+      "size": 17565
     },
     {
       "path": "monitoring/source/it-portal/internal/store/local_directory_test.go",
@@ -21704,6 +21719,11 @@
       "size": 14128
     },
     {
+      "path": "monitoring/source/it-portal/internal/store/managed_ad_directory.go",
+      "sha256": "b274e1f022878ee28b513f2e9716a27204f5f847aed007bd43dbcd1e3251bf73",
+      "size": 1555
+    },
+    {
       "path": "monitoring/source/it-portal/internal/store/migration_upgrade_test.go",
       "sha256": "b9d0da2916a17d9fe3e64c319133f540db448fd12b35989b9f7fa7d83c78a8dc",
       "size": 3024
@@ -21720,8 +21740,8 @@
     },
     {
       "path": "monitoring/source/it-portal/internal/store/modules.go",
-      "sha256": "adeef8404255cec91fbaf4bec33afadcff6ce79077baefb7cc7b78ac5a5428d5",
-      "size": 18622
+      "sha256": "6a07f1acb0bd2c53d5ffc24d34c32b2cf3d6bab24033b63e0375f5f26b330736",
+      "size": 19775
     },
     {
       "path": "monitoring/source/it-portal/internal/store/modules_integration_test.go",
@@ -21862,6 +21882,11 @@
       "path": "monitoring/source/it-portal/internal/store/store_integration_test.go",
       "sha256": "bf653fd31ee589db4428a89bd60e70d1c5fa839dcbfb9e24ffd537037e190c4a",
       "size": 30984
+    },
+    {
+      "path": "monitoring/source/it-portal/internal/store/syslog_removal_test.go",
+      "sha256": "bd46d505bb07e3e059561d99a822dcea97a918d9ab7754ea60792806ee0f7657",
+      "size": 5504
     },
     {
       "path": "monitoring/source/it-portal/internal/store/vpn_network_recovery.go",

@@ -66,7 +66,27 @@ func (s *Store) QueueModuleWithCredential(ctx context.Context, actor, key, id, a
 	return s.queueModule(ctx, actor, key, id, action, input, credential, "")
 }
 
-func (s *Store) queueModule(ctx context.Context, actor, key, id, action string, input model.ModuleRequest, credential *ModuleCredential, failedVPNInstallID string) (model.ModuleInstance, model.Job, error) {
+// QueueSyslogRemovalCheck observes an unconfirmed removal once under the original
+// actor's current permissions. A failed refresh cannot schedule another check.
+func (s *Store) QueueSyslogRemovalCheck(ctx context.Context, instance model.ModuleInstance) error {
+	var actor string
+	err := s.Pool.QueryRow(ctx, `SELECT actor FROM jobs WHERE id=$1 AND target=$2 AND kind='module'
+AND status IN ('failed','unknown') AND body #>> '{parameters,action}'='remove' AND body #>> '{parameters,instance_id}'=$2`,
+		instance.LastJobID, instance.ID).Scan(&actor)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if actor == "" || actor == "system:modules" {
+		return ErrInvalid
+	}
+	_, _, err = s.queueModule(ctx, actor, "syslog-removal-check:"+instance.LastJobID, instance.ID, "refresh", model.ModuleRequest{}, nil, instance.LastJobID)
+	return err
+}
+
+func (s *Store) queueModule(ctx context.Context, actor, key, id, action string, input model.ModuleRequest, credential *ModuleCredential, recoveryJobID string) (model.ModuleInstance, model.Job, error) {
 	var instance model.ModuleInstance
 	var job model.Job
 	credentialFingerprint := ""
@@ -193,15 +213,19 @@ func (s *Store) queueModule(ctx context.Context, actor, key, id, action string, 
 		if busy {
 			return instance, job, ErrConflict
 		}
-		if instance.DesiredState == "removed" && action != "remove" {
+		if recoveryJobID != "" && action == "refresh" {
+			if instance.ModuleID != "syslog" || instance.Mode != "local" || instance.DesiredState != "removed" ||
+				instance.ObservedState != "unavailable" || instance.LastJobID != recoveryJobID {
+				return instance, job, ErrConflict
+			}
+		} else if instance.DesiredState == "removed" && action != "remove" {
 			return instance, job, ErrConflict
-		}
-		if failedVPNInstallID != "" {
+		} else if recoveryJobID != "" {
 			failed, err := failedVPNNetworkInstall(ctx, tx, instance)
 			if err != nil && !errors.Is(err, ErrNotFound) {
 				return instance, job, err
 			}
-			if failed.ID != failedVPNInstallID || failed.Actor != actor {
+			if failed.ID != recoveryJobID || failed.Actor != actor {
 				return instance, job, ErrConflict
 			}
 		}

@@ -33,6 +33,8 @@ DEFAULT = {'address': '', 'port': 5514, 'tcp': True, 'udp': True, 'retention_day
 API_PORT = '9428/tcp'
 STORAGE = '/victoria-logs-data'
 LIMITS = {'sources': 100, 'messages': 200}
+QUERY_PAGE_BYTES = 12 * 1024**2
+REPLY_PAGE_BYTES = 3 * 1024**2
 PROTOCOLS = ('tcp', 'udp')
 RFC3339 = re.compile(r'(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?(Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)', re.ASCII)
 LOG_CONFIG = {'Type': 'local', 'Config': {'max-size': '1m', 'max-file': '2'}}
@@ -50,6 +52,10 @@ def invalid():
 
 def unavailable():
     return RequestError(503, 'syslog_unavailable', 'Сервер журналов недоступен.')
+
+
+def busy():
+    return RequestError(429, 'syslog_busy', 'Сервер журналов обрабатывает другие запросы.')
 
 
 def settings(value):
@@ -170,8 +176,16 @@ class SyslogController:
         bundle = registry.get('syslog')
         if (registry.get('schema') != 1 or registry.get('installation') != self.installation
                 or installation.get('install_id') != self.installation or not re.fullmatch('[0-9a-f]{64}', registry.get('manifest_sha256', ''))
-                or registry['manifest_sha256'] != installation.get('manifest_sha256') or not isinstance(bundle, dict) or set(bundle) != {'server'}):
+                or registry['manifest_sha256'] != installation.get('manifest_sha256')):
             raise ValueError('Invalid Syslog installation identity')
+        self.query_slots = threading.BoundedSemaphore(2)
+        if 'syslog' not in registry and getattr(parent, 'on_demand', False) is True:
+            # A failed download or completed removal may leave no image entry.
+            # Only the existing absence checks can run without the descriptor.
+            self.image = None
+            return
+        if not isinstance(bundle, dict) or set(bundle) != {'server'}:
+            raise ValueError('Invalid Syslog image descriptor')
         self.image = bundle['server']
         expected = {'org.opencontainers.image.version': '1.54.0', 'pl.upstream.version': '1.54.0', 'pl.module.id': 'syslog',
                     'pl.module.role': 'server', 'pl.module.config.version': '1', 'pl.build.variant': 'upstream-pinned'}
@@ -181,7 +195,6 @@ class SyslogController:
                 or any((self.image['labels'] or {}).get(k) != v for k, v in expected.items())):
             raise ValueError('Invalid Syslog image descriptor')
         self.version = expected['org.opencontainers.image.version']
-        self.query_slots = threading.BoundedSemaphore(2)
 
     def names(self, instance, suffix=''):
         return self.installation + '-syslog-' + identifier(instance) + suffix
@@ -193,6 +206,8 @@ class SyslogController:
         return lock(self.operations / ('instance-' + identifier(instance) + '.lock'), exclusive)
 
     def path(self, instance, create=False):
+        if self.image is None:
+            raise ValueError('Syslog image descriptor unavailable')
         path = self.instances / identifier(instance)
         directory(path, create=create)
         return path
@@ -567,49 +582,84 @@ class SyslogController:
                 return {'state': 'error', 'operation_id': operation, 'version': '', 'endpoint': '', 'targets_up': 0, 'targets_total': 0,
                         'error': _files.module_network_error(error, 'Операция с сервером журналов прервана. Проверьте состояние экземпляра.')}
 
-    def query(self, instance, action, parameters):
-        self.state(instance)
-        obj = self.inspect(instance)
-        if not obj or not obj['State'].get('Running'):
-            raise RequestError(503, 'syslog_stopped', 'Сервер журналов остановлен.')
-        connection = http.client.HTTPConnection('127.0.0.1', self.api_port(obj), timeout=7)
+    def query_port(self, instance):
         try:
-            connection.request('POST', '/select/logsql/query', urlencode(parameters),
-                               {'Content-Type': 'application/x-www-form-urlencoded', 'Accept-Encoding': 'identity'})
-            response = connection.getresponse()
-            if response.status != 200:
-                raise unavailable()
+            self.state(instance)
+            obj = self.inspect(instance)
+            if not obj or not obj['State'].get('Running'):
+                raise RequestError(503, 'syslog_stopped', 'Сервер журналов остановлен.')
+            return self.api_port(obj)
+        except RequestError:
+            raise
+        except (ValueError, OSError, TypeError, KeyError):
+            raise RequestError(503, 'syslog_inspect_failed', 'Не удалось проверить состояние сервера журналов.') from None
+
+    def query(self, instance, action, parameters):
+        # Only replay a read that failed quickly, before any results. Keep the
+        # same query slot and verify the private binding again on the next try.
+        for attempt in range(2):
+            connection = http.client.HTTPConnection('127.0.0.1', self.query_port(instance), timeout=7)
+            started, response = time.monotonic(), None
+            try:
+                connection.request('POST', '/select/logsql/query', urlencode(parameters),
+                                   {'Content-Type': 'application/x-www-form-urlencoded', 'Accept-Encoding': 'identity'})
+                response = connection.getresponse()
+                if response.status == 200:
+                    return self.read_page(response, action)
+                if response.status == 429:
+                    raise busy()
+                failure = RequestError(503, 'syslog_query_failed', f'Сервер журналов вернул ошибку HTTP {response.status}.')
+                if response.status not in (502, 503) or response.getheader('Retry-After') is not None:
+                    raise failure
+            except socket.timeout:
+                raise RequestError(503, 'syslog_query_timeout', 'Запрос к серверу журналов занял слишком много времени. Сократите период.') from None
+            except (OSError, http.client.HTTPException) as error:
+                failure = RequestError(503, 'syslog_connection_failed', 'Не удалось получить ответ от сервера журналов.')
+                if response is not None or not isinstance(error, (ConnectionResetError, BrokenPipeError)):
+                    raise failure from None
+            finally:
+                connection.close()
+            if attempt or time.monotonic() - started >= .5:
+                raise failure
+            time.sleep(.2)
+
+    def read_page(self, response, action):
+        try:
             rows, received, returned = [], 0, 0
+            limit = LIMITS[action]
             deadline = time.monotonic() + 7
-            while len(rows) <= LIMITS[action]:
+            while True:
                 if time.monotonic() >= deadline:
-                    raise unavailable()
-                line = response.readline(512 * 1024 + 1)
+                    raise socket.timeout()
+                # Escaped Windows events can span hundreds of KiB. Bound the
+                # whole page and read only one byte to detect another row.
+                line = response.readline(1 if len(rows) == limit else QUERY_PAGE_BYTES - received + 1)
                 if not line:
-                    break
+                    if response.length:
+                        raise http.client.IncompleteRead(b'', response.length)
+                    return {'items': rows, 'truncated': False}
                 received += len(line)
-                if len(line) > 512 * 1024 or received > 12 * 1024**2:
+                if len(rows) == limit or received > QUERY_PAGE_BYTES:
                     if rows:
                         return {'items': rows, 'truncated': True}
-                    raise unavailable()
+                    raise ValueError('Oversized query response')
                 row = json.loads(line)
                 if not isinstance(row, dict) or not isinstance(row.get('_time'), str):
-                    raise unavailable()
+                    raise ValueError('Invalid query row')
                 item = self.result_row(row, action)
                 returned += len(encoded(item))
-                if returned > 3 * 1024**2:
+                if returned > REPLY_PAGE_BYTES:
                     return {'items': rows, 'truncated': True}
                 rows.append(item)
-            return {'items': rows[:LIMITS[action]], 'truncated': len(rows) > LIMITS[action]}
-        finally:
-            connection.close()
+        except (ValueError, TypeError):
+            raise RequestError(503, 'syslog_invalid_response', 'Сервер журналов вернул некорректные данные.') from None
 
     @staticmethod
     def result_row(row, action):
         def field(key, limit):
             value = row.get(key, '')
             if not isinstance(value, str):
-                raise unavailable()
+                raise ValueError('Invalid query field')
             if len(value) > limit:
                 return value[:limit - 1] + '…'
             return value
@@ -645,7 +695,7 @@ class SyslogController:
                     result = {**state['configuration'], 'revision': state['revision'], 'addresses': self.host_addresses()}
                 else:
                     if not self.query_slots.acquire(blocking=False):
-                        raise RequestError(429, 'syslog_busy', 'Сервер журналов обрабатывает другие запросы.')
+                        raise busy()
                     try:
                         result = self.query(instance, action, params)
                     finally:

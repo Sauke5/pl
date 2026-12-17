@@ -143,6 +143,10 @@ func (m *Manager) Execute(ctx context.Context, j model.Job) (map[string]any, err
 			}
 			if err == nil {
 				observed, err = m.Controller.Apply(ctx, op)
+				if err == nil && instance.ModuleID == "syslog" && instance.DesiredState == "removed" &&
+					(observed.OperationID != op.OperationID || observed.Error != "") {
+					err = errors.New("Host controller не подтвердил удаление Syslog")
+				}
 			}
 			if action == "configure" {
 				instance.ConfigurationError = ""
@@ -363,6 +367,13 @@ func (m *Manager) Schedule(ctx context.Context) {
 			continue
 		}
 		if instance.ModuleID == "mailcow" {
+			continue
+		}
+		if instance.ModuleID == "syslog" && instance.Mode == "local" && instance.DesiredState == "removed" &&
+			instance.ObservedState == "unavailable" && m.Controller != nil {
+			// A lost removal response can leave the singleton occupied. Use a
+			// typed refresh so the controller checks all Syslog artifacts.
+			_ = m.Store.QueueSyslogRemovalCheck(ctx, instance)
 			continue
 		}
 		if instance.DesiredState != "enabled" || instance.ObservedState == "pending" {

@@ -121,6 +121,7 @@ type Identity struct {
 	Department        DepartmentResolution `json:"department"`
 	HeadDepartmentIDs []string             `json:"head_department_ids"`
 	LastSuccessAt     time.Time            `json:"last_success_at"`
+	ManagedADRevision int64                `json:"managed_ad_revision,omitempty"`
 }
 
 type Projection struct {

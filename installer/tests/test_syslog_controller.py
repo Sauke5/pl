@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
 import http.client
+import http.server
 import importlib.util
 import io
 import json
@@ -150,6 +151,54 @@ class StateTests(unittest.TestCase):
         self.assertTrue(self.file.exists())
         self.c.docker.assert_not_called()
 
+    def test_on_demand_removal_without_a_downloaded_image_confirms_absence_only(self):
+        registry = self.root / 'private/module-images.json'
+        sl.atomic(registry, {'schema': 1, 'installation': self.c.installation, 'manifest_sha256': 'a' * 64})
+        with self.assertRaises(ValueError):
+            sl.SyslogController(self.c.parent)
+        self.c.parent.on_demand = True
+        controller = sl.SyslogController(self.c.parent)
+        operation = {'instance_id': self.instance, 'module_id': 'syslog', 'action': 'remove', 'operation_id': str(uuid.uuid4())}
+        self.assertEqual(controller.execute(operation)['state'], 'error')
+        self.assertEqual(self.c.state(self.instance), self.previous)
+        controller.docker.assert_not_called()
+
+        self.file.unlink()
+        self.file.parent.rmdir()
+        controller.docker.return_value = b''
+        check = {**operation, 'operation_id': str(uuid.uuid4()), 'action': 'refresh'}
+        for request in (operation, operation, check):
+            result = controller.execute(request)
+            self.assertEqual((result['state'], result['operation_id']), ('absent', request['operation_id']))
+        self.assertEqual({call.args[:2] for call in controller.docker.call_args_list},
+                         {('container', 'ls'), ('network', 'ls'), ('volume', 'ls')})
+        controller.docker.reset_mock()
+        for action in ('install', 'enable'):
+            result = controller.execute({**operation, 'action': action, 'operation_id': str(uuid.uuid4())})
+            self.assertEqual(result['state'], 'error')
+        controller.docker.assert_not_called()
+        self.assertFalse(self.file.parent.exists())
+
+    def test_removal_without_image_rejects_residual_artifacts_or_invalid_identity(self):
+        self.c.parent.on_demand = True
+        registry = self.root / 'private/module-images.json'
+        body = {'schema': 1, 'installation': self.c.installation, 'manifest_sha256': 'a' * 64}
+        for invalid in ({**body, 'installation': 'pl-123456789012'}, {**body, 'syslog': None}):
+            sl.atomic(registry, invalid)
+            with self.assertRaises(ValueError):
+                sl.SyslogController(self.c.parent)
+        sl.atomic(registry, body)
+        controller = sl.SyslogController(self.c.parent)
+        instance = str(uuid.uuid4())
+        for artifact in ('container', 'network', 'volume'):
+            with self.subTest(artifact=artifact), patch.object(controller, 'container_id', return_value=artifact == 'container'), \
+                    patch.object(controller, 'resource', side_effect=lambda _, kind: kind == artifact):
+                for action in ('remove', 'refresh'):
+                    result = controller.execute({'instance_id': instance, 'module_id': 'syslog', 'action': action,
+                                                 'operation_id': str(uuid.uuid4())})
+                    self.assertEqual(result['state'], 'error')
+        controller.docker.assert_not_called()
+
     def test_enable_never_replaces_a_previously_created_data_volume(self):
         sl.atomic(self.file, {**self.previous, 'storage_created': True})
         with patch.object(self.c, 'resource', return_value=None) as resource:
@@ -173,7 +222,8 @@ class StateTests(unittest.TestCase):
         self.c.docker.return_value = json.dumps([foreign]).encode()
         with patch.object(self.c, 'container_id', return_value=identity), patch.object(self.c, 'verify_image', return_value={'Config': {}}), \
                 patch.object(sl.http.client, 'HTTPConnection') as native:
-            self.assertEqual(self.call('messages', WINDOW)['status'], 503)
+            result = self.call('messages', WINDOW)
+            self.assertEqual((result['status'], result['body']['error']['code']), (503, 'syslog_inspect_failed'))
             self.assertEqual(self.call('receiver-get', {})['status'], 503)
             native.assert_not_called()
         running = {'State': {'Running': True}, 'NetworkSettings': {'Ports': {sl.API_PORT: [{'HostIp': '127.0.0.1', 'HostPort': '12345'}]}}}
@@ -195,6 +245,128 @@ class StateTests(unittest.TestCase):
                     self.assertEqual((len(page['items']), page['truncated']), (limit, True))
         with self.c.query_slots, self.c.query_slots:
             self.assertEqual(self.call('messages', WINDOW)['status'], 429)
+
+    def test_device_page_recovers_after_a_short_query_failure(self):
+        requests = []
+
+        class API(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                requests.append((self.path, self.rfile.read(int(self.headers['Content-Length']))))
+                self.send_response(503 if len(requests) == 1 else 200)
+                self.end_headers()
+                if len(requests) > 1:
+                    self.wfile.write(b'{"_time":"2026-02-10T10:01:02Z","hostname":"router","_msg":"uplink"}\n')
+
+        with http.server.HTTPServer(('127.0.0.1', 0), API) as server:
+            worker = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': .02}, daemon=True)
+            worker.start()
+            try:
+                port = {'HostIp': '127.0.0.1', 'HostPort': str(server.server_port)}
+                running = {'State': {'Running': True}, 'NetworkSettings': {'Ports': {sl.API_PORT: [port]}}}
+                with patch.object(self.c, 'inspect', return_value=running) as inspect:
+                    page = self.call('messages', {**WINDOW, 'source': 'router', 'address': '192.0.2.4'})
+            finally:
+                server.shutdown()
+                worker.join(timeout=2)
+        self.assertEqual(page['status'], 200, page)
+        self.assertEqual([row['message'] for row in page['body']['items']], ['uplink'])
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(inspect.call_count, 2)
+        self.assertEqual(requests[0], requests[1])
+        self.assertEqual(requests[0][0], '/select/logsql/query')
+
+    def test_clearing_event_id_filter_keeps_large_windows_events_readable(self):
+        running = {'State': {'Running': True}, 'NetworkSettings': {'Ports': {sl.API_PORT: [{'HostIp': '127.0.0.1', 'HostPort': '12345'}]}}}
+        def event(event_id, text):
+            message = json.dumps({'EventID': event_id, 'Message': text}, ensure_ascii=False, separators=(',', ':'))
+            return json.dumps({'_time': '2026-02-10T10:01:02Z', 'hostname': 'fs01', 'severity': '3', '_msg': message},
+                              ensure_ascii=False).encode() + b'\n'
+        large, small = event(4625, 'Отказ ' * 60000), event(101, 'Test')
+        self.assertGreater(len(large), 512 * 1024)
+        with patch.object(self.c, 'inspect', return_value=running), patch.object(sl.http.client, 'HTTPConnection') as native:
+            response = native.return_value.getresponse.return_value
+            response.status, response.length = 200, None
+            for text, data, expected in (('"EventID":101', small, [101]), ('', large + small, [4625, 101]),
+                                         ('', small + large + small, [101, 4625, 101])):
+                with self.subTest(text=text, count=len(expected)):
+                    response.readline = io.BytesIO(data).readline
+                    result = self.call('messages', {**WINDOW, 'severity': '3', 'text': text})
+                    self.assertEqual(result['status'], 200, result.get('body', {}).get('error'))
+                    self.assertFalse(result['body']['truncated'])
+                    items = result['body']['items']
+                    self.assertEqual(len(items), len(expected))
+                    for row, event_id in zip(items, expected):
+                        self.assertTrue(row['message'].startswith('{"EventID":' + str(event_id) + ','))
+                        if event_id == 4625:
+                            self.assertEqual(len(row['message']), 8192)
+                            self.assertTrue(row['message'].endswith('…'))
+        self.assertEqual(native.call_count, 3)
+
+    def test_page_read_budget_and_one_row_lookahead(self):
+        first = b'{"_time":"2026-02-10T10:01:02Z","_msg":"ok"}\n'
+        for action in ('messages', 'sources'):
+            with self.subTest(action=action):
+                full = first * sl.LIMITS[action]
+                stream = io.BytesIO(full + b'not part of the visible page\n')
+                page = self.c.read_page(stream, action)
+                self.assertEqual((len(page['items']), page['truncated']), (sl.LIMITS[action], True))
+                self.assertEqual(stream.tell(), len(full) + 1)
+
+        stream = io.BytesIO(first + b'x' * (12 * 1024**2 + 1024))
+        page = self.c.read_page(stream, 'messages')
+        self.assertEqual((len(page['items']), page['truncated']), (1, True))
+        self.assertLessEqual(stream.tell(), 12 * 1024**2 + 1)
+
+    def test_query_errors_are_bounded_and_do_not_disclose_contents(self):
+        running = {'State': {'Running': True}, 'NetworkSettings': {'Ports': {sl.API_PORT: [{'HostIp': '127.0.0.1', 'HostPort': '12345'}]}}}
+        cases = (
+            (503, None, 2, 503, 'syslog_query_failed'),
+            (503, '30', 1, 503, 'syslog_query_failed'),
+            (400, None, 1, 503, 'syslog_query_failed'),
+            (429, None, 1, 429, 'syslog_busy'),
+            (http.client.RemoteDisconnected('private'), None, 2, 503, 'syslog_connection_failed'),
+            (TimeoutError('private'), None, 1, 503, 'syslog_query_timeout'),
+            (200, None, 1, 503, 'syslog_invalid_response'),
+        )
+        for outcome, retry_after, attempts, status, code in cases:
+            with self.subTest(outcome=outcome, retry_after=retry_after), patch.object(self.c, 'inspect', return_value=running), \
+                    patch.object(sl.http.client, 'HTTPConnection') as native, patch.object(sl.time, 'sleep'):
+                getresponse = native.return_value.getresponse
+                if isinstance(outcome, Exception):
+                    getresponse.side_effect = outcome
+                else:
+                    response = getresponse.return_value
+                    response.status, response.getheader.return_value = outcome, retry_after
+                    response.readline.return_value = b'private\n'
+                result = self.call('sources', WINDOW)
+                self.assertEqual((result['status'], result['body']['error']['code']), (status, code))
+                self.assertNotIn('private', str(result))
+                self.assertEqual((getresponse.call_count, native.return_value.close.call_count), (attempts, attempts))
+
+    def test_slow_or_partially_read_queries_are_not_repeated(self):
+        running = {'State': {'Running': True}, 'NetworkSettings': {'Ports': {sl.API_PORT: [{'HostIp': '127.0.0.1', 'HostPort': '12345'}]}}}
+        with patch.object(self.c, 'inspect', return_value=running), patch.object(sl.http.client, 'HTTPConnection') as native, \
+                patch.object(sl.time, 'monotonic', return_value=0) as clock:
+            def slow_reset():
+                clock.return_value += 3
+                raise ConnectionResetError()
+            getresponse = native.return_value.getresponse
+            getresponse.side_effect = slow_reset
+            result = self.call('messages', WINDOW)
+            self.assertEqual(result['body']['error']['code'], 'syslog_connection_failed')
+            self.assertEqual(getresponse.call_count, 1)
+
+            stream = Mock()
+            stream.makefile.return_value = io.BytesIO(b'HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\n{"_time":"2026-02-10T10:01:02Z"}\n')
+            response = http.client.HTTPResponse(stream)
+            response.begin()
+            getresponse.side_effect, getresponse.return_value = None, response
+            result = self.call('messages', WINDOW)
+            self.assertEqual(result['body']['error']['code'], 'syslog_connection_failed')
+            self.assertEqual(getresponse.call_count, 2)
 
     def test_unix_hmac_rejects_altered_request_and_returns_json_envelope(self):
         spec = importlib.util.spec_from_file_location('pl_syslog_hmac_test', BASE / 'module-controller.py')

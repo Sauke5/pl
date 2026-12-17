@@ -124,7 +124,7 @@ func validNamespace(ns string) bool {
 
 func (s *Store) Lookup(ctx context.Context, subject string, now time.Time) (Projection, error) {
 	var body []byte
-	err := s.pool.QueryRow(ctx, "SELECT body FROM org_employees WHERE subject=$1", subject).Scan(&body)
+	err := s.pool.QueryRow(ctx, "SELECT body FROM org_employees WHERE subject=$1 AND body->'managed_ad_revision' IS NULL", subject).Scan(&body)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Projection{}, ErrNotFound
 	}
@@ -154,6 +154,14 @@ func beginWrite(ctx context.Context, pool *pgxpool.Pool) (pgx.Tx, error) {
 	return tx, nil
 }
 func readEmployee(ctx context.Context, tx pgx.Tx, subject string) (EmployeeRecord, error) {
+	record, err := readEmployeeRecord(ctx, tx, subject)
+	if err == nil && record.Identity.ManagedADRevision != 0 {
+		return EmployeeRecord{}, ErrConflict
+	}
+	return record, err
+}
+
+func readEmployeeRecord(ctx context.Context, tx pgx.Tx, subject string) (EmployeeRecord, error) {
 	var r EmployeeRecord
 	var body []byte
 	e := tx.QueryRow(ctx, "SELECT provider,provider_namespace,object_guid,body FROM org_employees WHERE subject=$1", subject).Scan(&r.Provider, &r.ProviderNamespace, &r.ObjectGUID, &body)
@@ -174,7 +182,7 @@ func (s *Store) SaveEmployee(ctx context.Context, r EmployeeRecord, expectedRevi
 	if !validText(actor) || !validText(r.Identity.Subject) || !validText(r.Identity.Name) || r.Provider != "ad" || !validNamespace(r.ProviderNamespace) || len(r.ObjectGUID) != 16 || now.IsZero() || r.Identity.LastSuccessAt.IsZero() || r.Identity.LastSuccessAt.After(now) {
 		return Identity{}, ErrInvalid
 	}
-	if r.Identity.Subject != "ad:"+r.ProviderNamespace+":"+hex.EncodeToString(r.ObjectGUID) {
+	if r.Identity.ManagedADRevision != 0 || r.Identity.Subject != "ad:"+r.ProviderNamespace+":"+hex.EncodeToString(r.ObjectGUID) {
 		return Identity{}, ErrInvalid
 	}
 	tx, e := beginWrite(ctx, s.pool)
@@ -535,7 +543,7 @@ func (s *Store) snapshotPage(ctx context.Context, kind, raw string, limit int, n
 			return nil, "", "", e
 		}
 		if kind == "employees" {
-			_, e = tx.Exec(ctx, "INSERT INTO org_snapshot_items(snapshot_id,item_key,body) SELECT $1,subject,body FROM org_employees", c.Snapshot)
+			_, e = tx.Exec(ctx, "INSERT INTO org_snapshot_items(snapshot_id,item_key,body) SELECT $1,subject,body FROM org_employees WHERE body->'managed_ad_revision' IS NULL", c.Snapshot)
 		} else {
 			rows, err := tx.Query(ctx, "SELECT id FROM org_departments ORDER BY id")
 			if err != nil {
@@ -707,7 +715,8 @@ func (s *Store) Changes(ctx context.Context, after string, limit int) (ChangesPa
 	if sequence > max {
 		return p, ErrInvalidCursor
 	}
-	rows, e := tx.Query(ctx, "SELECT sequence,body FROM org_outbox WHERE sequence>$1 ORDER BY sequence LIMIT $2", sequence, limit)
+	// Managed login events are delivered via the module directory only.
+	rows, e := tx.Query(ctx, "SELECT sequence,body FROM org_outbox WHERE sequence>$1 AND body #> '{identity,managed_ad_revision}' IS NULL ORDER BY sequence LIMIT $2", sequence, limit)
 	if e != nil {
 		return p, e
 	}
@@ -731,6 +740,9 @@ func (s *Store) Changes(ctx context.Context, after string, limit int) (ChangesPa
 	rows.Close()
 	if e != nil {
 		return p, e
+	}
+	if len(p.Items) < limit {
+		sequence = max
 	}
 	p.NextCursor = changeCursor(sequence)
 	if e = tx.Commit(ctx); e != nil {

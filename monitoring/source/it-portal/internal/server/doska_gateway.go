@@ -128,7 +128,7 @@ func (g *doskaGateway) identity(ctx context.Context, subject string, now time.Ti
 	}
 	var p organization.Projection
 	var e error
-	if subject == "local-admin" || strings.HasPrefix(subject, "local:") {
+	if subject == "local-admin" || strings.HasPrefix(subject, "local:") || g.managedADSubject(subject) {
 		p, e = g.server.localDoskaIdentity(ctx, subject, now)
 	} else {
 		p, e = organization.NewStore(g.server.Store.Pool).Lookup(ctx, subject, now)
@@ -140,6 +140,35 @@ func (g *doskaGateway) identity(ctx context.Context, subject string, now time.Ti
 		return p, errDoskaIdentityDenied
 	}
 	return p, nil
+}
+
+func (g *doskaGateway) managedADSubject(subject string) bool {
+	return strings.HasPrefix(subject, "ad:") && g.server.localDoskaDirectorySource().ManagedAD
+}
+
+func (g *doskaGateway) sessionIdentity(ctx context.Context, sess session, checkedAt time.Time) (organization.Projection, error) {
+	subject := sess.User.ID
+	if !g.managedADSubject(subject) {
+		return g.identity(ctx, subject, checkedAt)
+	}
+	if sess.verifiedADRevision == 0 {
+		return organization.Projection{}, errDoskaIdentityDenied
+	}
+	// Every request has already passed the live AD check. Avoid taking the
+	// directory writer lock for every asset during the first half of a lease.
+	p, err := g.identity(ctx, subject, time.Now())
+	if err == nil && p.ManagedADRevision == sess.verifiedADRevision && p.Name == sess.User.Name &&
+		checkedAt.Sub(p.LastSuccessAt) < p.ValidUntil.Sub(p.LastSuccessAt)/2 {
+		return p, nil
+	}
+	if err != nil && !errors.Is(err, organization.ErrNotFound) && !errors.Is(err, errDoskaIdentityDenied) {
+		return p, err
+	}
+	org := organization.NewStore(g.server.Store.Pool)
+	if err = org.ConfirmManagedAD(ctx, subject, sess.User.Name, sess.verifiedADRevision, checkedAt); err != nil {
+		return organization.Projection{}, err
+	}
+	return g.identity(ctx, subject, time.Now())
 }
 
 // Login return targets are configured document pages, never API/asset lanes.
@@ -180,7 +209,7 @@ func (g *doskaGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	p, e := g.identity(checkRequest.Context(), sess.User.ID, checkedAt)
+	p, e := g.sessionIdentity(checkRequest.Context(), sess, checkedAt)
 	if e != nil {
 		doskaGatewayIdentityProblem(w, e)
 		return

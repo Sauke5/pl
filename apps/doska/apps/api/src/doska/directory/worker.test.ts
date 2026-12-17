@@ -8,17 +8,33 @@ import {
   vi,
 } from "vite-plus/test";
 import { DirectoryClientError, type PlatformDirectoryClient } from "./client";
+import type { DirectoryIdentity } from "./dto";
 import {
   DirectoryProjectionError,
   type PostgresDirectoryProjection,
 } from "./projection";
+import { createIdentityRefresher } from "./refresh-identity";
 import { DirectoryWorker, directoryReadyFetch } from "./worker";
 
-// The injected projection owns persistence in these tests; never create a pool.
-vi.mock("../../database", () => ({ default: {} }));
+// Read the projected row under the same checks as a request, without a pool.
+const projectedRows = vi.hoisted(() => vi.fn());
+vi.mock("../../database", () => ({
+  default: {
+    transaction: (run: (tx: unknown) => Promise<unknown>) => {
+      const tx = {
+        select: () => tx,
+        from: () => tx,
+        where: () => tx,
+        for: (lock: string) => (lock === "update" ? projectedRows() : []),
+      };
+      return run(tx);
+    },
+  },
+}));
 
 const workers: DirectoryWorker[] = [];
 beforeEach(() => {
+  projectedRows.mockReset().mockReturnValue([]);
   vi.useFakeTimers();
   vi.setSystemTime(new Date("2026-10-23T10:00:00Z"));
 });
@@ -83,6 +99,21 @@ async function start(worker: DirectoryWorker) {
   await vi.advanceTimersByTimeAsync(0);
 }
 
+function employee(): DirectoryIdentity {
+  return {
+    schema_version: 1,
+    sub: "ad:0123456789abcdef:000102030405060708090a0b0c0d0e0f",
+    name: "Employee",
+    state: "active",
+    identity_revision: 1,
+    department_state: "resolved",
+    primary_department_id: "personal",
+    head_department_ids: [],
+    observed_at: new Date().toISOString(),
+    valid_until: new Date(Date.now() + 600_000).toISOString(),
+  };
+}
+
 describe("directory worker", () => {
   it("starts cold even with an existing durable revision and waits for publication", async () => {
     const f = fixture();
@@ -112,6 +143,197 @@ describe("directory worker", () => {
     expect(f.client.departments).toHaveBeenCalledOnce();
     expect(f.client.changes.mock.calls).toEqual([["D"], ["D"]]);
     expect(f.worker.ready()).toBe(true);
+  });
+
+  it("publishes a newly verified employee before resolving the first request", async () => {
+    const f = fixture();
+    await start(f.worker);
+    const identity = employee();
+    const department = {
+      id: "personal",
+      name: "Personal",
+      active: true,
+      revision: 1,
+      head_subjects: [],
+    };
+    f.client.changes.mockResolvedValueOnce({
+      schema_version: 1,
+      items: [
+        {
+          type: "department.changed",
+          cursor: "D1",
+          event_id: "one",
+          occurred_at: identity.observed_at,
+          department,
+        },
+        {
+          type: "identity.changed",
+          cursor: "D2",
+          event_id: "two",
+          occurred_at: identity.observed_at,
+          subject: identity.sub,
+          identity_revision: 1,
+          previous_department_id: null,
+          primary_department_id: "personal",
+          identity,
+        },
+      ],
+      next_cursor: "D2",
+    });
+    const source = { identity: vi.fn(async () => identity) };
+    const published = deferred<number>();
+    f.projection.publish.mockReturnValueOnce(published.promise);
+    const resolve = vi.fn().mockResolvedValue({ subject: identity.sub });
+    const refresh = createIdentityRefresher(
+      source,
+      () => f.worker.catchUp(),
+      undefined,
+      resolve,
+    );
+    const requests = [refresh(identity.sub), refresh(identity.sub)];
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.projection.publish).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        departments: [department],
+        identities: [identity],
+        cursor: "D2",
+      }),
+      8,
+    );
+    expect(resolve).not.toHaveBeenCalled();
+    projectedRows.mockReturnValue([
+      {
+        active: true,
+        sourceAbsent: false,
+        revision: 1,
+        primaryDepartmentId: "personal",
+        headDepartmentIds: [],
+        observedAt: new Date(identity.observed_at),
+        validUntil: new Date(identity.valid_until),
+      },
+    ]);
+    published.resolve(9);
+    expect(await Promise.all(requests)).toEqual([
+      { subject: identity.sub },
+      { subject: identity.sub },
+    ]);
+    expect(source.identity).toHaveBeenCalledTimes(2);
+    expect(projectedRows).toHaveBeenCalledTimes(2);
+    expect(resolve).toHaveBeenCalledExactlyOnceWith(identity.sub);
+    expect(f.client.changes).toHaveBeenCalledTimes(2);
+  });
+
+  it("fails closed if the employee is revoked during catch-up or still missing afterwards", async () => {
+    const identity = employee();
+    const source = { identity: vi.fn(async () => identity) };
+    const catchUp = vi.fn(async () => true);
+    const resolve = vi.fn();
+    const refresh = createIdentityRefresher(
+      source,
+      catchUp,
+      undefined,
+      resolve,
+    );
+    source.identity.mockResolvedValueOnce(identity).mockResolvedValueOnce({
+      ...identity,
+      state: "disabled",
+    });
+    expect(await refresh(identity.sub)).toBeNull();
+    expect(await refresh(identity.sub)).toBeNull();
+    expect(source.identity).toHaveBeenCalledTimes(4);
+    expect(catchUp).toHaveBeenCalledTimes(2);
+    expect(resolve).not.toHaveBeenCalled();
+  });
+
+  it("does not trigger synchronization for inactive, expired, foreign or older observations", async () => {
+    const identity = employee();
+    const source = { identity: vi.fn(async () => identity) };
+    const catchUp = vi.fn(async () => true);
+    const resolve = vi.fn();
+    const refresh = createIdentityRefresher(
+      source,
+      catchUp,
+      undefined,
+      resolve,
+    );
+    source.identity
+      .mockResolvedValueOnce({ ...identity, state: "disabled" })
+      .mockResolvedValueOnce({
+        ...identity,
+        observed_at: new Date(Date.now() - 1_000).toISOString(),
+        valid_until: identity.observed_at,
+      })
+      .mockResolvedValueOnce({ ...identity, sub: "other" });
+    projectedRows
+      .mockReturnValueOnce([])
+      .mockReturnValueOnce([{ revision: 2 }]);
+    for (let i = 0; i < 4; i++) expect(await refresh(identity.sub)).toBeNull();
+    expect(catchUp).not.toHaveBeenCalled();
+    expect(resolve).not.toHaveBeenCalled();
+  });
+
+  it("coalesces requests behind an in-flight poll and keeps one periodic timer", async () => {
+    const f = fixture();
+    await start(f.worker);
+    const pending =
+      deferred<Awaited<ReturnType<PlatformDirectoryClient["changes"]>>>();
+    f.client.changes.mockReturnValueOnce(pending.promise);
+    await vi.advanceTimersByTimeAsync(15_000);
+    const requests = [f.worker.catchUp(), f.worker.catchUp()];
+    expect(f.client.changes).toHaveBeenCalledTimes(2);
+    pending.resolve({ schema_version: 1, items: [], next_cursor: "D2" });
+    expect(await Promise.all(requests)).toEqual([true, true]);
+    expect(f.client.changes.mock.calls).toEqual([["D"], ["D"], ["D2"]]);
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(f.client.changes).toHaveBeenCalledTimes(4);
+    expect(f.report).not.toHaveBeenCalled();
+  });
+
+  it("reads changes again for logins arriving after a catch-up read", async () => {
+    const f = fixture();
+    await start(f.worker);
+    const firstPublication = deferred<number>();
+    f.projection.publish.mockReturnValueOnce(firstPublication.promise);
+    const first = f.worker.catchUp();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.client.changes).toHaveBeenCalledTimes(2);
+    const next = [f.worker.catchUp(), f.worker.catchUp()];
+    firstPublication.resolve(9);
+    expect(await first).toBe(true);
+    expect(await Promise.all(next)).toEqual([true, true]);
+    expect(f.client.changes).toHaveBeenCalledTimes(3);
+    expect(f.projection.publish.mock.calls.at(-1)?.[1]).toBe(9);
+  });
+
+  it("never treats a prior lease as a successful catch-up", async () => {
+    const f = fixture();
+    expect(await f.worker.catchUp()).toBe(false);
+    await start(f.worker);
+    f.client.changes.mockRejectedValueOnce(
+      new DirectoryClientError("unavailable"),
+    );
+    expect(await f.worker.catchUp()).toBe(false);
+    expect(f.worker.ready()).toBe(true);
+    await f.worker.stop();
+    expect(await f.worker.catchUp()).toBe(false);
+    expect(f.client.changes).toHaveBeenCalledTimes(2);
+  });
+
+  it("bounds the shared wait without starting another poll during a slow publication", async () => {
+    const f = fixture();
+    await start(f.worker);
+    const publication = deferred<number>();
+    f.projection.publish.mockReturnValueOnce(publication.promise);
+    const wait = f.worker.catchUp();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(await wait).toBe(false);
+    const later = f.worker.catchUp();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(await later).toBe(false);
+    expect(f.client.changes).toHaveBeenCalledTimes(2);
+    publication.resolve(9);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(f.projection.publish.mock.calls.at(-1)?.[1]).toBe(9);
   });
 
   it("does not extend readiness on request failures and expires at the original deadline", async () => {

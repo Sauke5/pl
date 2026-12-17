@@ -11,7 +11,10 @@ import (
 )
 
 func (s *Server) localDoskaDirectorySource() store.LocalDirectoryConfig {
-	return store.LocalDirectoryConfig{UsersEnabled: s.Config.LocalUsersEnabled, BuiltinEnabled: s.Config.LocalAdminHashFile != ""}
+	return store.LocalDirectoryConfig{
+		UsersEnabled: s.Config.LocalUsersEnabled, BuiltinEnabled: s.Config.LocalAdminHashFile != "",
+		ManagedAD: s.Config.PortableRelease && s.Config.DoskaAD == nil,
+	}
 }
 
 // Gateway assertions and native Directory reads share the same source, revision
@@ -30,7 +33,7 @@ func (s *Server) localDoskaIdentity(ctx context.Context, subject string, now tim
 	}
 	return organization.Project(organization.Identity{
 		Subject: identity.Subject, Name: identity.Name, Revision: uint64(identity.Revision),
-		AccountState:      organization.AccountState(identity.State),
+		ManagedADRevision: identity.ManagedADRevision, AccountState: organization.AccountState(identity.State),
 		Department:        organization.ResolveDepartment(candidates, nil),
 		HeadDepartmentIDs: append([]string{}, identity.HeadDepartmentIDs...), LastSuccessAt: identity.ObservedAt,
 	}, now, identity.ValidUntil.Sub(identity.ObservedAt)), nil

@@ -24,6 +24,8 @@ type session struct {
 	User      model.User
 	CSRF      string
 	ExpiresAt time.Time
+	// Set only on this request, after a live managed AD check and session recheck.
+	verifiedADRevision int64
 }
 type contextKey int
 
@@ -74,6 +76,9 @@ func (s *Server) readSession(r *http.Request) (session, error) {
 				e = s.Store.Pool.QueryRow(r.Context(), `SELECT EXISTS(SELECT 1 FROM sessions WHERE token_hash=$1 AND user_id=$2 AND expires_at>now())`, hash(c.Value), v.User.ID).Scan(&alive)
 				if e == nil && !alive {
 					e = errADCredentials
+				}
+				if e == nil {
+					v.verifiedADRevision = managed.Revision
 				}
 			}
 		}

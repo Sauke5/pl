@@ -24,7 +24,7 @@ const maxLocalDirectoryRevision int64 = 9007199254740991
 
 var ErrLocalDirectoryResync = errors.New("local_directory_resync_required")
 
-type LocalDirectoryConfig struct{ UsersEnabled, BuiltinEnabled bool }
+type LocalDirectoryConfig struct{ UsersEnabled, BuiltinEnabled, ManagedAD bool }
 type LocalDirectoryIdentity struct {
 	SchemaVersion       int       `json:"schema_version"`
 	Subject             string    `json:"sub"`
@@ -36,6 +36,7 @@ type LocalDirectoryIdentity struct {
 	HeadDepartmentIDs   []string  `json:"head_department_ids"`
 	ObservedAt          time.Time `json:"observed_at"`
 	ValidUntil          time.Time `json:"valid_until"`
+	ManagedADRevision   int64     `json:"-"`
 }
 type LocalDirectoryDepartment struct {
 	ID           string   `json:"id"`
@@ -53,6 +54,8 @@ type localDirectoryAccount struct {
 	Subject, Name, State     string
 	Admin                    bool
 	Revision, SourceRevision int64
+	ObservedAt               time.Time
+	ManagedADRevision        int64
 }
 type localDirectoryCursor struct{ Snapshot, Kind, After string }
 
@@ -70,8 +73,16 @@ func localDirectoryWorkspace(subject string) string {
 	return uuid.NewSHA1(uuid.NameSpaceURL, []byte("urn:pl-local:workspace:"+subject)).String()
 }
 func localDirectoryIdentity(account localDirectoryAccount, now time.Time) LocalDirectoryIdentity {
+	if account.ManagedADRevision > 0 {
+		// Directory polling can renew local facts, but only AD can renew AD facts.
+		now = account.ObservedAt
+	}
 	department := localDirectoryWorkspace(account.Subject)
-	return LocalDirectoryIdentity{SchemaVersion: 1, Subject: account.Subject, Name: account.Name, State: account.State, Revision: account.Revision, DepartmentState: "resolved", PrimaryDepartmentID: &department, HeadDepartmentIDs: []string{}, ObservedAt: now.UTC(), ValidUntil: now.Add(localDirectoryIdentityTTL).UTC()}
+	return LocalDirectoryIdentity{
+		SchemaVersion: 1, Subject: account.Subject, Name: account.Name, State: account.State, Revision: account.Revision,
+		DepartmentState: "resolved", PrimaryDepartmentID: &department, HeadDepartmentIDs: []string{},
+		ObservedAt: now.UTC(), ValidUntil: now.Add(localDirectoryIdentityTTL).UTC(), ManagedADRevision: account.ManagedADRevision,
+	}
 }
 func localDirectoryDepartment(account localDirectoryAccount) LocalDirectoryDepartment {
 	return LocalDirectoryDepartment{ID: localDirectoryWorkspace(account.Subject), Name: "Личное пространство · " + account.Name, Revision: account.Revision, Active: account.State == "active", HeadSubjects: []string{}}
@@ -207,21 +218,24 @@ func (s *Store) localDirectoryTransactionFor(ctx context.Context, c LocalDirecto
    ON CONFLICT(subject) DO UPDATE SET revision=EXCLUDED.revision,source_revision=EXCLUDED.source_revision,name=EXCLUDED.name,admin=EXCLUDED.admin,state=EXCLUDED.state,updated_at=EXCLUDED.updated_at`, subject, account.Revision, account.SourceRevision, account.Name, account.Admin, account.State, now); err != nil {
 			return fail(err)
 		}
-		department := localDirectoryDepartment(account)
-		if err = localDirectoryEvent(ctx, tx, map[string]any{"type": "department.changed", "department": department}, now); err != nil {
-			return fail(err)
-		}
-		identity := localDirectoryIdentity(account, now)
-		var previousDepartment *string
-		if exists {
-			value := localDirectoryWorkspace(subject)
-			previousDepartment = &value
-		}
-		if err = localDirectoryEvent(ctx, tx, map[string]any{"type": "identity.changed", "subject": subject, "identity_revision": account.Revision, "previous_department_id": previousDepartment, "primary_department_id": identity.PrimaryDepartmentID, "identity": identity}, now); err != nil {
+		if err = publishDirectoryAccount(ctx, tx, account, now); err != nil {
 			return fail(err)
 		}
 	}
 	return tx, nil
+}
+
+func publishDirectoryAccount(ctx context.Context, tx pgx.Tx, account localDirectoryAccount, now time.Time) error {
+	department := localDirectoryDepartment(account)
+	if err := localDirectoryEvent(ctx, tx, map[string]any{"type": "department.changed", "department": department}, now); err != nil {
+		return err
+	}
+	identity := localDirectoryIdentity(account, now)
+	var previousDepartment *string
+	if account.Revision > 1 {
+		previousDepartment = &department.ID
+	}
+	return localDirectoryEvent(ctx, tx, map[string]any{"type": "identity.changed", "subject": account.Subject, "identity_revision": account.Revision, "previous_department_id": previousDepartment, "primary_department_id": identity.PrimaryDepartmentID, "identity": identity}, now)
 }
 
 func localDirectoryEvent(ctx context.Context, tx pgx.Tx, event map[string]any, now time.Time) error {
@@ -239,6 +253,13 @@ func scanLocalDirectoryAccount(row pgx.Row) (account localDirectoryAccount, err 
 	return account, translate(err)
 }
 func (s *Store) LocalDirectoryIdentity(ctx context.Context, c LocalDirectoryConfig, subject string, now time.Time) (LocalDirectoryIdentity, error) {
+	if c.ManagedAD && strings.HasPrefix(subject, "ad:") {
+		account, err := scanDirectoryProjection(s.Pool.QueryRow(ctx, managedADAccounts+" AND e.subject=$1", subject))
+		if err != nil {
+			return LocalDirectoryIdentity{}, err
+		}
+		return localDirectoryIdentity(account, now), nil
+	}
 	if !localDirectorySubject(subject) {
 		return LocalDirectoryIdentity{}, ErrNotFound
 	}
@@ -305,16 +326,24 @@ func (s *Store) LocalDirectorySnapshot(ctx context.Context, c LocalDirectoryConf
 		if _, err = tx.Exec(ctx, "INSERT INTO pl_local_directory_snapshots(id,watermark,expires_at) VALUES($1,$2,$3)", cursor.Snapshot, watermark, now.Add(localDirectorySnapshotTTL)); err != nil {
 			return page, err
 		}
-		rows, e := tx.Query(ctx, "SELECT subject,name,admin,state,revision,source_revision FROM pl_local_directory_accounts ORDER BY subject")
+		query := "SELECT subject,name,state,revision,$1::timestamptz,0::bigint FROM pl_local_directory_accounts"
+		if c.ManagedAD {
+			query += " UNION ALL " + managedADAccounts
+		}
+		rows, e := tx.Query(ctx, query+" ORDER BY subject LIMIT $2", now, maxLocalDirectoryAccounts+1)
 		if e != nil {
 			return page, e
 		}
 		accounts := []localDirectoryAccount{}
 		for rows.Next() {
-			var account localDirectoryAccount
-			if e = rows.Scan(&account.Subject, &account.Name, &account.Admin, &account.State, &account.Revision, &account.SourceRevision); e != nil {
+			account, err := scanDirectoryProjection(rows)
+			if err != nil {
 				rows.Close()
-				return page, e
+				return page, err
+			}
+			if len(accounts) >= maxLocalDirectoryAccounts {
+				rows.Close()
+				return page, ErrInvalid
 			}
 			accounts = append(accounts, account)
 		}
@@ -427,7 +456,16 @@ func (s *Store) LocalDirectoryChanges(ctx context.Context, c LocalDirectoryConfi
 			if json.Unmarshal(body["identity"], &identity) != nil {
 				return page, ErrInvalid
 			}
-			account, e := scanLocalDirectoryAccount(tx.QueryRow(ctx, "SELECT subject,name,admin,state,revision,source_revision FROM pl_local_directory_accounts WHERE subject=$1", identity.Subject))
+			var account localDirectoryAccount
+			var e error
+			if strings.HasPrefix(identity.Subject, "ad:") {
+				account, e = scanDirectoryProjection(tx.QueryRow(ctx, managedADAccounts+" AND e.subject=$1", identity.Subject))
+				if errors.Is(e, ErrNotFound) || !c.ManagedAD {
+					return page, ErrLocalDirectoryResync
+				}
+			} else {
+				account, e = scanLocalDirectoryAccount(tx.QueryRow(ctx, "SELECT subject,name,admin,state,revision,source_revision FROM pl_local_directory_accounts WHERE subject=$1", identity.Subject))
+			}
 			if e != nil {
 				return page, e
 			}
